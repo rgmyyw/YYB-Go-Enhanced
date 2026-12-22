@@ -18,12 +18,15 @@ QYWX_TOKEN = __import__("os").getenv("QYWX_TOKEN", "")  # 企业微信机器人 
 """
 蜜雪冰城小程序动态 code 版
 
-⚠️ 实测 2026-09-09：登录/code2Session/用户信息/雪王铺均正常；签到接口被服务端版本闸门拦截（"请升级至最新版本"），
-   需抓包当前版本小程序的 signin 请求补齐新版校验参数后恢复。
+🔧 2026-12-22 修复签到"请升级至最新版本"：解包微信 2.8.79 版小程序（wx7696c66d2245d107），
+   根因 = 服务端升级了请求校验。新版客户端所有请求统一带 version 头 + s=3 参数 + MD5 签名
+   （salt_weixin 盐 + 4 段 int32 绝对值变换，见 enhance_sign），旧 RSA-SHA256 签名已废弃删除。
+   签名实现已与包内 JS 逐字节对拍一致；签到过闸效果待真机复验。
+   端点未变：GET /v1/customer/signin、GET /v1/customer/info、duiba 雪王铺均保留。
 
 功能：
   1. 本地 code 服务获取微信 code
-  2. /v1/app/code2Session + /v1/app/regByUnionid 两步登录（RSA-SHA256 签名）
+  2. /v1/app/code2Session + /v1/app/regByUnionid 两步登录（MD5 签名）
   3. 每日签到（领雪王币）
   4. 雪王铺活动访问
   5. 查询雪王币余额
@@ -34,13 +37,12 @@ QYWX_TOKEN = __import__("os").getenv("QYWX_TOKEN", "")  # 企业微信机器人 
   QYWX_TOKEN        企业微信机器人 Webhook key，可选（机器人地址 ?key= 后面的值）
   PROXY_API         品赞代理提取 API，可选
   PROXY_TYPE        http / socks5，默认 http
-  MXBC_TOKEN        抓包 Access-Token 直填兜底，多账号换行或 & 分割，可选
 
 依赖：
-  pip install requests cryptography
+  pip install requests
 """
 
-import base64
+import hashlib
 import json
 import os
 import random
@@ -51,8 +53,6 @@ from typing import Any, Dict, List, Tuple
 from urllib.parse import quote, urlparse
 
 import requests
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding
 
 
 APP_NAME = "蜜雪冰城小程序"
@@ -77,7 +77,9 @@ REQUEST_TIMEOUT = 30
 BASE_URL = "https://mxsa.mxbc.net"
 API_BASE = f"{BASE_URL}/api"
 APP_ID = "d82be6bbc1da11eb9dd000163e122ecb"  # 蜜雪业务 appId（签名用）
-APP_VERSION = "2.8.28"
+APP_VERSION = "2.8.79"  # 解包 wx7696c66d2245d107 小程序包（2026-12-17）所得
+SALT_WEIXIN = "0d787c102fe2f7b4279af8925819d5fd"  # 新版 MD5 签名盐（包内 @/config/index）
+SIGN_VERSION = 3  # 请求参数 s=3（服务端按 s 判签名算法版本，旧 RSA 客户端无 s 被版本闸门拦截）
 
 CODE2SESSION_URL = f"{API_BASE}/v1/app/code2Session"
 REG_BY_UNIONID_URL = f"{API_BASE}/v1/app/regByUnionid"
@@ -86,37 +88,6 @@ SIGNIN_URL = f"{API_BASE}/v1/customer/signin"
 DUIBA_LOGIN_URL = f"{API_BASE}/v1/duiba/getLoginUrl"
 
 COOKIE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mxbccookie.json")
-
-PRIVATE_KEY_STR = """-----BEGIN PRIVATE KEY-----
-MIIEvwIBADANBgkqhkiG9w0BAQEFAASCBKkwggSlAgEAAoIBAQCtypUdHZJKlQ9L
-L6lIJSphnhqjke7HclgWuWDRWvzov30du235cCm13mqJ3zziqLCwstdQkuXo9sOP
-Ih94t6nzBHTuqYA1whrUnQrKfv9X4/h3QVkzwT+xWflE+KubJZoe+daLKkDeZjVW
-nUku8ov0E5vwADACfntEhAwiSZUALX9UgNDTPbj5ESeII+VztZ/KOFsRHMTfDb1G
-IR/dAc1mL5uYbh0h2Fa/fxRPgf7eJOeWGiygesl3CWj0Ue13qwX9PcG7klJXfToI
-576MY+A7027a0aZ49QhKnysMGhTdtFCksYG0lwPz3bIR16NvlxNLKanc2h+ILTFQ
-bMW/Y3DRAgMBAAECggEBAJGTfX6rE6zX2bzASsu9HhgxKN1VU6/L70/xrtEPp4SL
-SpHKO9/S/Y1zpsigr86pQYBx/nxm4KFZewx9p+El7/06AX0djOD7HCB2/+AJq3iC
-5NF4cvEwclrsJCqLJqxKPiSuYPGnzji9YvaPwArMb0Ff36KVdaHRMw58kfFys5Y2
-HvDqh4x+sgMUS7kSEQT4YDzCDPlAoEFgF9rlXnh0UVS6pZtvq3cR7pR4A9hvDgX9
-wU6zn1dGdy4MEXIpckuZkhwbqDLmfoHHeJc5RIjRP7WIRh2CodjetgPFE+SV7Sdj
-ECmvYJbet4YLg+Qil0OKR9s9S1BbObgcbC9WxUcrTgECgYEA/Yj8BDfxcsPK5ebE
-9N2teBFUJuDcHEuM1xp4/tFisoFH90JZJMkVbO19rddAMmdYLTGivWTyPVsM1+9s
-tq/NwsFJWHRUiMK7dttGiXuZry+xvq/SAZoitgI8tXdDXMw7368vatr0g6m7ucBK
-jZWxSHjK9/KVquVr7BoXFm+YxaECgYEAr3sgVNbr5ovx17YriTqe1FLTLMD5gPrz
-ugJj7nypDYY59hLlkrA/TtWbfzE+vfrN3oRIz5OMi9iFk3KXFVJMjGg+M5eO9Y8m
-14e791/q1jUuuUH4mc6HttNRNh7TdLg/OGKivE+56LEyFPir45zw/dqwQM3jiwIz
-yPz/+bzmfTECgYATxrOhwJtc0FjrReznDMOTMgbWYYPJ0TrTLIVzmvGP6vWqG8rI
-S8cYEA5VmQyw4c7G97AyBcW/c3K1BT/9oAj0wA7wj2JoqIfm5YPDBZkfSSEcNqqy
-5Ur/13zUytC+VE/3SrrwItQf0QWLn6wxDxQdCw8J+CokgnDAoehbH6lTAQKBgQCE
-67T/zpR9279i8CBmIDszBVHkcoALzQtU+H6NpWvATM4WsRWoWUx7AJ56Z+joqtPK
-G1WztkYdn/L+TyxWADLvn/6Nwd2N79MyKyScKtGNVFeCCJCwoJp4R/UaE5uErBNn
-OH+gOJvPwHj5HavGC5kYENC1Jb+YCiEDu3CB0S6d4QKBgQDGYGEFMZYWqO6+LrfQ
-ZNDBLCI2G4+UFP+8ZEuBKy5NkDVqXQhHRbqr9S/OkFu+kEjHLuYSpQsclh6XSDks
-5x/hQJNQszLPJoxvGECvz5TN2lJhuyCupS50aGKGqTxKYtiPHpWa8jZyjmanMKnE
-dOGyw/X4SFyodv8AEloqd81yGg==
------END PRIVATE KEY-----"""
-
-PRIVATE_KEY = None
 
 
 def now_text() -> str:
@@ -430,69 +401,38 @@ def get_code(server: str) -> str | None:
         return None
 
 
-def get_rsa_key():
-    global PRIVATE_KEY
-    if PRIVATE_KEY is None:
-        try:
-            PRIVATE_KEY = serialization.load_pem_private_key(
-                PRIVATE_KEY_STR.encode("utf-8"), password=None
-            )
-        except Exception:
-            PRIVATE_KEY = False
-    if PRIVATE_KEY is False:
-        return None
-    return PRIVATE_KEY
+def sign_content(params: Dict[str, Any]) -> str:
+    """createStrBeforeSign：键排序、跳过空值（0 保留）、对象 JSON 化后 k=v & 拼接（照包内实现）。"""
+    parts: List[str] = []
+    for key in sorted(params.keys()):
+        value = params[key]
+        if value or value == 0:
+            if isinstance(value, (dict, list)):
+                value = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+            parts.append(f"{key}={value}")
+    return "&".join(parts)
 
 
-def sha256_with_rsa(content: str) -> str | None:
-    """RSA-SHA256 签名，base64 后做 URL 变体替换（照源脚本）。"""
-    key = get_rsa_key()
-    if key is None:
-        print("❌ [签名] cryptography 未安装或私钥解析失败，请 pip install cryptography")
-        return None
-    try:
-        signature = key.sign(
-            content.encode("utf-8"),
-            padding.PKCS1v15(),
-            hashes.SHA256(),
-        )
-        return base64.b64encode(signature).decode("utf-8").replace("/", "_").replace("+", "-")
-    except Exception as exc:
-        print(f"❌ [签名] 签名异常: {exc}")
-        return None
-
-
-def ts13() -> str:
-    return str(int(time.time() * 1000))
-
-
-def signed_params(extra: Dict[str, Any] | None = None) -> Dict[str, Any]:
-    """GET 场景签名参数：appId + t + sign（照源脚本拼串规则）。"""
-    t = ts13()
-    content = f"appId={APP_ID}&t={t}"
-    params: Dict[str, Any] = {"appId": APP_ID, "t": t}
-    if extra:
-        params.update(extra)
-    sign = sha256_with_rsa(content)
-    params["sign"] = sign or ""
+def enhance_sign(params: Dict[str, Any]) -> Dict[str, Any]:
+    """utils/enhanceMD5.js 复现：appId/t/s=3 入参，sign = md5(串+盐) + 4 段 int32 绝对值十进制拼接。"""
+    params.pop("sign", None)
+    params["appId"] = APP_ID
+    params["t"] = int(time.time() * 1000)
+    params["s"] = SIGN_VERSION
+    digest = hashlib.md5((sign_content(params) + SALT_WEIXIN).encode("utf-8")).hexdigest()
+    extra = ""
+    for index in range(4):
+        chunk = bytes.fromhex(digest[index * 8:(index + 1) * 8])
+        value = int.from_bytes(chunk, "big", signed=True)
+        if value == -(2 ** 31):  # 包内对 -2^31 特判为 2^31-1
+            value = 2 ** 31 - 1
+        extra += str(abs(value))
+    params["sign"] = digest + extra
     return params
 
 
-def get_signed_body(params: Dict[str, Any] | None = None) -> Dict[str, Any]:
-    """POST 场景签名体：appId/t 入体，键排序拼串签名（照源脚本）。"""
-    body = dict(params or {})
-    body["t"] = int(time.time() * 1000)
-    body["appId"] = APP_ID
-    content = "&".join(
-        f"{key}={json.dumps(body[key], ensure_ascii=False) if isinstance(body[key], (dict, list)) else body[key]}"
-        for key in sorted(body.keys())
-        if body[key] or body[key] == 0
-    )
-    body["sign"] = sha256_with_rsa(content) or ""
-    return body
-
-
-def common_headers(token: str | None = None, with_version: bool = False) -> Dict[str, str]:
+def common_headers(token: str | None = None, cid: str = "") -> Dict[str, str]:
+    """新版客户端所有请求统一带 version 头（request/index.js: h={version}）；x-ssos-cid/traceNo 每请求附上。"""
     headers = {
         "Host": "mxsa.mxbc.net",
         "User-Agent": (
@@ -501,12 +441,14 @@ def common_headers(token: str | None = None, with_version: bool = False) -> Dict
             "MicroMessenger/7.0.4.501 NetType/WIFI MiniProgramEnv/Windows WindowsWechat/WMPF"
         ),
         "xweb_xhr": "1",
+        "version": APP_VERSION,
         "Access-Token": token or "",
+        "x-ssos-cid": cid or "",
+        "traceNo": "",
         "Content-Type": "application/json",
         "Accept": "*/*",
         "Referer": f"https://servicewechat.com/{APPID}/59/page-frame.html",
         "Accept-Language": "en-us,en",
-        # version 仅登录接口携带，业务接口带 version 会触发「请升级至最新版本」
     }
     return headers
 
@@ -545,8 +487,8 @@ def login_by_code(server: str, code: str, proxies: Dict[str, str] | None) -> Tup
         session_resp = request_with_proxy(
             "POST",
             CODE2SESSION_URL,
-            headers=common_headers(with_version=True),
-            json=get_signed_body({"miniAppId": APPID, "code": code}),
+            headers=common_headers(),
+            json=enhance_sign({"miniAppId": APPID, "code": code}),
             proxies=proxies,
             server=server,
         )
@@ -564,8 +506,8 @@ def login_by_code(server: str, code: str, proxies: Dict[str, str] | None) -> Tup
         reg_resp = request_with_proxy(
             "POST",
             REG_BY_UNIONID_URL,
-            headers=common_headers(with_version=True),
-            json=get_signed_body({
+            headers=common_headers(),
+            json=enhance_sign({
                 "code": code,
                 "openId": open_id,
                 "unionid": union_id,
@@ -589,12 +531,12 @@ def login_by_code(server: str, code: str, proxies: Dict[str, str] | None) -> Tup
         return None, None
 
 
-def api_get(server: str, url: str, token: str, proxies: Dict[str, str] | None, extra_params: Dict[str, Any] | None = None) -> Dict[str, Any]:
+def api_get(server: str, url: str, token: str, proxies: Dict[str, str] | None, extra_params: Dict[str, Any] | None = None, cid: str = "") -> Dict[str, Any]:
     response = request_with_proxy(
         "GET",
         url,
-        headers=common_headers(token),
-        params=signed_params(extra_params),
+        headers=common_headers(token, cid),
+        params=enhance_sign(dict(extra_params or {})),
         proxies=proxies,
         server=server,
     )
@@ -607,12 +549,12 @@ def api_get(server: str, url: str, token: str, proxies: Dict[str, str] | None, e
         }
 
 
-def api_post(server: str, url: str, token: str, proxies: Dict[str, str] | None, payload: Dict[str, Any]) -> Dict[str, Any]:
+def api_post(server: str, url: str, token: str, proxies: Dict[str, str] | None, payload: Dict[str, Any], cid: str = "") -> Dict[str, Any]:
     response = request_with_proxy(
         "POST",
         url,
-        headers=common_headers(token),
-        json=get_signed_body(payload),
+        headers=common_headers(token, cid),
+        json=enhance_sign(dict(payload or {})),
         proxies=proxies,
         server=server,
     )
@@ -645,7 +587,7 @@ def save_token_cache(cache: Dict[str, Any]) -> None:
         print(f"❌ [缓存] 保存失败: {exc}")
 
 
-def get_cached_token(server: str) -> str | None:
+def get_cached_token(server: str) -> Tuple[str | None, str]:
     cache = load_token_cache()
     data = cache.get(server)
     if data and data.get("token") and data.get("expireTime"):
@@ -653,40 +595,47 @@ def get_cached_token(server: str) -> str | None:
             expire = datetime.fromisoformat(data["expireTime"]).timestamp() * 1000
             if time.time() * 1000 < expire - 3600 * 1000:
                 print(f"✅ [缓存] 使用 {server} token")
-                return data["token"]
+                return data["token"], str(data.get("cid") or "")
             print("⚠️ [缓存] token 已过期")
         except Exception as exc:
             print(f"⚠️ [缓存] 过期时间解析异常: {exc}")
-    return None
+    return None, ""
 
 
-def set_cached_token(server: str, token: str, expire_time: str) -> None:
+def set_cached_token(server: str, token: str, expire_time: str, cid: str = "") -> None:
     cache = load_token_cache()
-    cache[server] = {"token": token, "expireTime": expire_time, "updateTime": datetime.now().isoformat()}
+    cache[server] = {"token": token, "cid": cid, "expireTime": expire_time, "updateTime": datetime.now().isoformat()}
     save_token_cache(cache)
 
 
-def login_with_cache(server: str, proxies: Dict[str, str] | None) -> Tuple[str | None, Dict[str, Any] | None]:
+def login_with_cache(server: str, proxies: Dict[str, str] | None) -> Tuple[str | None, str, Dict[str, Any] | None]:
     """优先使用缓存 token（客户信息接口验证），失效自动 code 刷新"""
-    cache_token = get_cached_token(server)
+    cache_token, cache_cid = get_cached_token(server)
     if cache_token:
         print("🔍 [缓存] 验证 token")
         try:
-            info = api_get(server, CUSTOMER_INFO_URL, cache_token, proxies)
+            info = api_get(server, CUSTOMER_INFO_URL, cache_token, proxies, cid=cache_cid)
             if info.get("code") == 0:
                 print(f"✅ [缓存] token 有效，用户: {mask_phone(safe_data(info).get('mobilePhone')) or '未知'} 雪王币: {safe_data(info).get('customerPoint')}")
-                return cache_token, None
+                return cache_token, cache_cid, None
         except Exception as exc:
             print(f"⚠️ [缓存] 验证异常: {exc}")
         print("⚠️ [缓存] token 已失效，重新登录")
 
     code = get_code(server)
     if not code:
-        return None, None
+        return None, "", None
 
     token, raw_login = login_by_code(server, code, proxies)
     if not token:
-        return None, raw_login
+        return None, "", raw_login
+
+    cid = ""
+    if raw_login and isinstance(raw_login, dict):
+        inner = safe_data(raw_login)
+        customer_info = inner.get("customerInfo")
+        if isinstance(customer_info, dict):
+            cid = str(customer_info.get("customerId") or customer_info.get("id") or "")
 
     expire_time = None
     if raw_login and isinstance(raw_login, dict):
@@ -700,8 +649,8 @@ def login_with_cache(server: str, proxies: Dict[str, str] | None) -> Tuple[str |
         expire_time = datetime.fromtimestamp(time.time() + 24 * 3600).isoformat()
     elif not isinstance(expire_time, str):
         expire_time = datetime.fromtimestamp(expire_time / 1000).isoformat()
-    set_cached_token(server, token, expire_time)
-    return token, raw_login
+    set_cached_token(server, token, expire_time, cid)
+    return token, cid, raw_login
 
 
 def run_account(index: int, total: int, server: str) -> Dict[str, Any]:
@@ -730,7 +679,7 @@ def run_account(index: int, total: int, server: str) -> Dict[str, Any]:
     print(f"⏳ [延迟] 启动延迟 {delay}s")
     sleep(delay)
 
-    token, raw_login = login_with_cache(server, proxies)
+    token, cid, raw_login = login_with_cache(server, proxies)
     if not token:
         result["error"] = f"登录失败: {json_preview(raw_login)}"
         return result
@@ -739,7 +688,7 @@ def run_account(index: int, total: int, server: str) -> Dict[str, Any]:
 
     try:
         # 签到
-        signin_resp = api_get(server, SIGNIN_URL, token, proxies)
+        signin_resp = api_get(server, SIGNIN_URL, token, proxies, cid=cid)
         if signin_resp.get("code") == 0:
             data = safe_data(signin_resp)
             days = data.get("ruleValueGrowth", "?")
@@ -753,7 +702,7 @@ def run_account(index: int, total: int, server: str) -> Dict[str, Any]:
 
         # 雪王铺活动
         lottery_parts: List[str] = []
-        duiba_resp = api_get(server, DUIBA_LOGIN_URL, token, proxies)
+        duiba_resp = api_get(server, DUIBA_LOGIN_URL, token, proxies, cid=cid)
         if duiba_resp.get("code") == 0 and safe_data(duiba_resp).get("loginUrl"):
             login_url = safe_data(duiba_resp).get("loginUrl")
             origin = urlparse(login_url).scheme + "://" + urlparse(login_url).netloc
@@ -804,7 +753,7 @@ def run_account(index: int, total: int, server: str) -> Dict[str, Any]:
         result["lotteryMsg"] = "、".join(lottery_parts) if lottery_parts else "-"
 
         # 余额
-        info_resp = api_get(server, CUSTOMER_INFO_URL, token, proxies)
+        info_resp = api_get(server, CUSTOMER_INFO_URL, token, proxies, cid=cid)
         if info_resp.get("code") == 0:
             data = safe_data(info_resp)
             points = data.get("customerPoint", "0")
