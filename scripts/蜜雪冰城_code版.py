@@ -18,13 +18,16 @@ QYWX_TOKEN = __import__("os").getenv("QYWX_TOKEN", "")  # 企业微信机器人 
 """
 蜜雪冰城小程序动态 code 版
 
-🔧 2026-12-22 修复签到"请升级至最新版本"：解包微信小程序（wx7696c66d2245d107），
-   根因 = 服务端升级了请求校验。新版客户端所有请求统一带 version 头 + s=3 参数 + MD5 签名
-   （salt_weixin 盐 + 4 段 int32 绝对值变换，见 enhance_sign），旧 RSA-SHA256 签名已废弃删除。
-   首次复测仍被拒，再解包 2.8.80 包对比：签名与端点无变化，唯一实质差异是版本号——
-   signin 闸门要求 version >= 2.8.80（登录/info/雪王铺不卡）。已升 APP_VERSION。
-   签名实现已与包内 JS 逐字节对拍一致；签到过闸效果待真机复验。
-   端点未变：GET /v1/customer/signin、GET /v1/customer/info、duiba 雪王铺均保留。
+🔧 2026-12-22 排查记录：
+   ① 解包 2.8.79/2.8.80 两版小程序，复刻新版校验（全请求 version 头 + s=3 + MD5 签名
+      salt_weixin + 4 段 int32 绝对值变换，见 enhance_sign），旧 RSA-SHA256 签名已删除。
+   ② 实测 2.8.80 版 + 真机手动签到同样被拒"请升级至最新版本"——原生 signin 端点已被
+      服务端整体关停（9 月起社区脚本全部失效，wxsign 项目也放弃 signin），非客户端问题。
+   ③ 替代方案：新增兑吧「雪王币抽奖」每日免费抽（会员权益 activityType=1013 入口 →
+      duiba 免密登录 → JS 挑战 Node 沙箱取 token → luck/draw.do），链路口径来自
+      wxsign 项目 2026-09-27 真机实测。活动规则禁止机器人，是否自动跑自行权衡。
+   签名实现已与包内 JS 逐字节对拍一致；抽奖链路待真机复验。
+   保留 signin 调用：服务端若恢复即自动生效。
 
 功能：
   1. 本地 code 服务获取微信 code
@@ -48,6 +51,9 @@ import hashlib
 import json
 import os
 import random
+import re
+import shutil
+import tempfile
 import time
 import traceback
 from datetime import datetime
@@ -90,6 +96,30 @@ SIGNIN_URL = f"{API_BASE}/v1/customer/signin"
 DUIBA_LOGIN_URL = f"{API_BASE}/v1/duiba/getLoginUrl"
 
 COOKIE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mxbccookie.json")
+
+# 兑吧「雪王币抽奖」每日免费抽（原生 signin 已被服务端关停，见文件头说明）
+MEMBER_RIGHTS_URL = f"{API_BASE}/v2/memberRights/mainPage/levels"
+DUIBA_MOBILE_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 13_2_3 like Mac OS X)mxsa_mxbc"
+LOTTERY_ACTIVITY_TYPE = 1013  # 雪王币抽奖（会员权益），wxsign 2026-09-27 实测口径
+NODE_TOKEN_RUNNER = r"""
+const vm = require('vm'), fs = require('fs');
+const ctx = vm.createContext({});
+ctx.window = ctx; ctx.globalThis = ctx;
+ctx.document = { createElement: () => ({ set innerHTML(code) { vm.runInContext(code, ctx); } }), head: { appendChild() {}, removeChild() {} } };
+ctx.location = { href: 'https://76177-activity.dexfu.cn/' };
+ctx.navigator = { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 13_2_3 like Mac OS X) mxsa_mxbc' };
+ctx.setTimeout = () => {};
+const names = () => new Set(Object.getOwnPropertyNames(ctx).filter(k => typeof ctx[k] === 'function'));
+vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), ctx);   // getTokenKey JS（解码器等辅助函数）
+const afterKey = names();
+vm.runInContext(fs.readFileSync(process.argv[3], 'utf8'), ctx);   // getToken JS（定义产出 token 的函数）
+const candidates = [...names()].filter(k => !afterKey.has(k));
+if (ctx.window.aWlgXsMotnsZuy) candidates.unshift('aWlgXsMotnsZuy');  // vendors.js 硬编码调用名
+for (const name of [...new Set(candidates)]) {
+  try { const t = ctx[name](); if (t) { process.stdout.write(String(t)); process.exit(0); } } catch (e) {}
+}
+process.exit(1);
+"""
 
 
 def now_text() -> str:
@@ -655,6 +685,126 @@ def login_with_cache(server: str, proxies: Dict[str, str] | None) -> Tuple[str |
     return token, cid, raw_login
 
 
+def find_lottery_jump_url(resp: Dict[str, Any]) -> str | None:
+    """从会员权益响应里找雪王币抽奖（activityType=1013）的 dexfu 活动链接。"""
+    def hunt(obj: Any) -> str | None:
+        if isinstance(obj, dict):
+            if obj.get("activityType") == LOTTERY_ACTIVITY_TYPE:
+                url = str(obj.get("jumpUrl") or obj.get("url") or "")
+                if "dexfu.cn" in url:
+                    return url
+            for value in obj.values():
+                found = hunt(value)
+                if found:
+                    return found
+        elif isinstance(obj, list):
+            for value in obj:
+                found = hunt(value)
+                if found:
+                    return found
+        return None
+
+    found = hunt(resp.get("data"))
+    if found:
+        return found
+    raw = json.dumps(resp.get("data") or {}, ensure_ascii=False)
+    for url in re.findall(r'https?://[^"\\]+dexfu\.cn[^"\\]*', raw):
+        if "/galaxy/app/project/" in url:
+            return url.replace("\\/", "/")
+    return None
+
+
+def eval_duiba_challenge(session: requests.Session, base_url: str, project_id: str) -> str | None:
+    """兑吧 JS 挑战：拉两段混淆 JS，Node 沙箱 eval 后调用 window 上新增的函数得 token。"""
+    node = shutil.which("node")
+    if not node:
+        print("⚠️ [抽奖] 未找到 node，无法执行兑吧 JS 挑战")
+        return None
+
+    key_js = session.get(
+        f"{base_url}/getTokenKey.query", params={"projectId": project_id}, timeout=REQUEST_TIMEOUT
+    ).json().get("data") or ""
+    tok_resp = session.get(
+        f"{base_url}/getToken.query", params={"projectId": project_id}, timeout=REQUEST_TIMEOUT
+    ).json()
+    tok_js = tok_resp.get("data") or ""
+    if not key_js or not tok_js:
+        print(f"⚠️ [抽奖] JS 挑战下发为空: key={len(key_js)} tok={len(tok_js)}")
+        return None
+
+    workdir = tempfile.mkdtemp(prefix="mxbc-challenge-")
+    try:
+        key_path = os.path.join(workdir, "key.js")
+        token_path = os.path.join(workdir, "token.js")
+        runner_path = os.path.join(workdir, "runner.js")
+        for path, content in (
+            (key_path, key_js),
+            (token_path, tok_js),
+            (runner_path, NODE_TOKEN_RUNNER),
+        ):
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(content)
+        import subprocess
+
+        proc = subprocess.run(
+            [node, runner_path, key_path, token_path],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+        print(f"⚠️ [抽奖] Node 沙箱未产出 token: {proc.stderr.strip()[:160]}")
+        return None
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def duiba_daily_draw(server: str, token: str, proxies: Dict[str, str] | None, cid: str = "") -> str:
+    """兑吧雪王币抽奖：权益入口 → 免密登录 → 状态检查 → JS 挑战 → 每日免费抽。"""
+    rights = api_post(server, MEMBER_RIGHTS_URL, token, proxies, {}, cid=cid)
+    jump_url = find_lottery_jump_url(rights)
+    if not jump_url:
+        return "未找到抽奖活动入口"
+
+    login = api_get(server, DUIBA_LOGIN_URL, token, proxies, {"dbredirect": quote(jump_url, safe="")}, cid=cid)
+    login_url = safe_data(login).get("loginUrl")
+    if login.get("code") != 0 or not login_url:
+        return f"免密登录失败: {login.get('msg') or json_preview(login, 160)}"
+    print(f"✅ [抽奖] 免密登录链接获取成功")
+
+    session = direct_session()
+    session.headers["User-Agent"] = DUIBA_MOBILE_UA
+    page = session.get(login_url, timeout=REQUEST_TIMEOUT, allow_redirects=True)
+    match = re.search(r"/galaxy/app/project/(\d+)/", page.url)
+    if not match:
+        return f"未落到抽奖活动页: {page.url[:120]}"
+    project_id = match.group(1)
+    base_url = f"https://{urlparse(page.url).netloc}/galaxy/app/project/{project_id}"
+    print(f"🎰 [抽奖] 活动 project={project_id}")
+
+    status = session.get(f"{base_url}/luck/index.do", timeout=REQUEST_TIMEOUT).json()
+    data = status.get("data") or {}
+    if data.get("remainFreeTimes") == 0:
+        return "今日免费次数已用完"
+    print(f"🎲 [抽奖] 剩余免费次数: {data.get('remainFreeTimes', '?')} 雪王币: {data.get('credits', '?')}")
+
+    challenge_token = eval_duiba_challenge(session, base_url, project_id)
+    if not challenge_token:
+        return "JS 挑战失败，未获得抽奖 token"
+
+    draw = session.get(
+        f"{base_url}/luck/draw.do",
+        params={"projectId": project_id, "token": challenge_token},
+        timeout=REQUEST_TIMEOUT,
+    ).json()
+    if draw.get("code") == "000000":
+        prize = (draw.get("data") or {}).get("optionName") or "未知奖品"
+        after = draw.get("data") or {}
+        return f"抽奖成功: {prize}（剩余免费 {after.get('remainFreeTimes', '?')}）"
+    return f"抽奖未中/失败: {draw.get('code')} {draw.get('msg') or json_preview(draw, 120)}"
+
+
 def run_account(index: int, total: int, server: str) -> Dict[str, Any]:
     result = {
         "server": server,
@@ -753,6 +903,17 @@ def run_account(index: int, total: int, server: str) -> Dict[str, Any]:
             print(f"⚠️ [雪王铺] {msg}")
 
         result["lotteryMsg"] = "、".join(lottery_parts) if lottery_parts else "-"
+
+        # 兑吧每日免费抽奖（原生 signin 已被服务端关停，抽奖是当前有效的雪王币来源）
+        try:
+            draw_msg = duiba_daily_draw(server, token, proxies, cid)
+            print(f"🎰 [抽奖] {draw_msg}")
+            lottery_parts.append(draw_msg)
+            result["lotteryMsg"] = "、".join(lottery_parts)
+        except Exception as exc:
+            print(f"⚠️ [抽奖] 异常: {exc}")
+            lottery_parts.append(f"抽奖异常: {exc}")
+            result["lotteryMsg"] = "、".join(lottery_parts)
 
         # 余额
         info_resp = api_get(server, CUSTOMER_INFO_URL, token, proxies, cid=cid)
