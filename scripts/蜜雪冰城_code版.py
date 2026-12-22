@@ -18,9 +18,11 @@ QYWX_TOKEN = __import__("os").getenv("QYWX_TOKEN", "")  # 企业微信机器人 
 """
 蜜雪冰城小程序动态 code 版
 
-🔧 2026-12-22 修复签到"请升级至最新版本"：解包微信 2.8.79 版小程序（wx7696c66d2245d107），
+🔧 2026-12-22 修复签到"请升级至最新版本"：解包微信小程序（wx7696c66d2245d107），
    根因 = 服务端升级了请求校验。新版客户端所有请求统一带 version 头 + s=3 参数 + MD5 签名
    （salt_weixin 盐 + 4 段 int32 绝对值变换，见 enhance_sign），旧 RSA-SHA256 签名已废弃删除。
+   首次复测仍被拒，再解包 2.8.80 包对比：签名与端点无变化，唯一实质差异是版本号——
+   signin 闸门要求 version >= 2.8.80（登录/info/雪王铺不卡）。已升 APP_VERSION。
    签名实现已与包内 JS 逐字节对拍一致；签到过闸效果待真机复验。
    端点未变：GET /v1/customer/signin、GET /v1/customer/info、duiba 雪王铺均保留。
 
@@ -77,7 +79,7 @@ REQUEST_TIMEOUT = 30
 BASE_URL = "https://mxsa.mxbc.net"
 API_BASE = f"{BASE_URL}/api"
 APP_ID = "d82be6bbc1da11eb9dd000163e122ecb"  # 蜜雪业务 appId（签名用）
-APP_VERSION = "2.8.79"  # 解包 wx7696c66d2245d107 小程序包（2026-12-17）所得
+APP_VERSION = "2.8.80"  # 解包 wx7696c66d2245d107 小程序包所得；2.8.80 起 signin 闸门要求此版本（实测 2.8.79 被拒）
 SALT_WEIXIN = "0d787c102fe2f7b4279af8925819d5fd"  # 新版 MD5 签名盐（包内 @/config/index）
 SIGN_VERSION = 3  # 请求参数 s=3（服务端按 s 判签名算法版本，旧 RSA 客户端无 s 被版本闸门拦截）
 
