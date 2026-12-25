@@ -19,6 +19,7 @@ import (
 const (
 	keepAliveRetryBackoff        = 5 * time.Minute
 	keepAliveExpiredRetryBackoff = 15 * time.Minute
+	renewalFailureNotifyAfter    = 30 * time.Minute
 	nativeKeepAliveInterval      = 18 * time.Hour
 	nativeKeepAlivePSKAhead      = 24 * time.Hour
 	nativeKeepAliveBackoff       = 30 * time.Minute
@@ -136,6 +137,9 @@ accountsLoop:
 			accountCtx, cancel := context.WithTimeout(ctx, keepAliveAccountTimeout(a.cfg.RequestTimeout))
 			defer cancel()
 			status, refreshed, err := a.refreshAccount(accountCtx, acc, false)
+			if errors.Is(err, store.ErrAccountAuthorizationChanged) || ctx.Err() != nil {
+				return
+			}
 			if err != nil {
 				fields := eventlog.ForAccount(acc)
 				fields.Rejections = eventRejections(err)
@@ -146,25 +150,28 @@ accountsLoop:
 				}
 				if status == "expired" || status == store.StatusSessionOnly {
 					a.clearKeepAliveRetry(acc.ID)
+					a.clearRenewalFailure(acc.ID)
 				} else {
-					now := time.Now()
-					a.setKeepAliveRetry(acc.ID, now.Add(keepAliveFailureBackoff(protocol.CredentialsFromMap(acc.Credentials), now)))
+					if since := a.noteRenewalFailure(acc.ID, now); now.Sub(since) >= renewalFailureNotifyAfter {
+						// Remind once per continuous outage, not once per scan.
+						a.notifyOffline(acc, renewalFailingStatus, err)
+					}
+					finished := time.Now()
+					a.setKeepAliveRetry(acc.ID, finished.Add(keepAliveFailureBackoff(protocol.CredentialsFromMap(acc.Credentials), finished)))
 				}
-				if ctx.Err() == nil {
-					log.Printf("keepalive: account id=%d refresh failed: %v", acc.ID, err)
-				}
+				log.Printf("keepalive: account id=%d refresh failed: %v", acc.ID, err)
 				return
 			}
 			if !refreshed {
-				if creds := protocol.CredentialsFromMap(acc.Credentials); creds.ExpiresAt > 0 && time.Now().Unix() >= creds.ExpiresAt {
-					now := time.Now()
-					a.setKeepAliveRetry(acc.ID, now.Add(keepAliveFailureBackoff(creds, now)))
+				// A skipped check or an unchanged response is not a recovery.
+				finished := time.Now()
+				if creds := protocol.CredentialsFromMap(acc.Credentials); creds.ExpiresAt > 0 && finished.Unix() >= creds.ExpiresAt {
+					a.setKeepAliveRetry(acc.ID, finished.Add(keepAliveFailureBackoff(creds, finished)))
 				} else {
 					a.clearKeepAliveRetry(acc.ID)
 				}
 				return
 			}
-			a.clearKeepAliveRetry(acc.ID)
 			a.events.Emit("keepalive.renewed", eventlog.ForAccount(acc))
 			log.Printf("keepalive: account id=%d credentials renewed", acc.ID)
 		}(acc)
@@ -228,6 +235,7 @@ func (a *App) runNativeKeepAlive(ctx context.Context, acc *store.WechatAccount, 
 			if saveErr == nil && applied {
 				a.invalidateProxyLease(acc.ID)
 				a.clearKeepAliveRetry(acc.ID)
+				a.clearRenewalFailure(acc.ID)
 				a.notifyOffline(acc, "expired", err)
 				fields.Recent = a.events.Recent(acc.ID, deathContextWindow, deathContextMax)
 				a.events.Emit("account.expired", fields)
@@ -288,6 +296,32 @@ func (a *App) clearKeepAliveRetry(accountID int64) {
 	a.keepAliveRetryMu.Lock()
 	delete(a.keepAliveRetryAt, accountID)
 	a.keepAliveRetryMu.Unlock()
+}
+
+// noteRenewalFailure stamps the first failure of the background renewal loop;
+// later failures keep that timestamp so the reminder measures the whole outage.
+func (a *App) noteRenewalFailure(accountID int64, now time.Time) time.Time {
+	a.renewalFailMu.Lock()
+	defer a.renewalFailMu.Unlock()
+	if since, ok := a.renewalFailSince[accountID]; ok {
+		return since
+	}
+	a.renewalFailSince[accountID] = now
+	return now
+}
+
+func (a *App) clearRenewalFailure(accountID int64) {
+	a.renewalFailMu.Lock()
+	defer a.renewalFailMu.Unlock()
+	delete(a.renewalFailSince, accountID)
+	a.notifier.forgetKinds(accountID, noticeRenewal)
+}
+
+func (a *App) renewalFailureSince(accountID int64) (time.Time, bool) {
+	a.renewalFailMu.Lock()
+	defer a.renewalFailMu.Unlock()
+	since, ok := a.renewalFailSince[accountID]
+	return since, ok
 }
 
 func keepAliveFailureBackoff(creds protocol.LoginBufferCredentials, now time.Time) time.Duration {
@@ -430,7 +464,7 @@ func (a *App) refreshAccountOnce(ctx context.Context, acc *store.WechatAccount, 
 		if setErr != nil {
 			err = fmt.Errorf("%v; update status: %w", err, setErr)
 		} else if !applied {
-			return "unknown", false, fmt.Errorf("account changed during refresh; result discarded: %w", err)
+			return "unknown", false, fmt.Errorf("account changed during refresh; result discarded: %w", store.ErrAccountAuthorizationChanged)
 		} else if status == "expired" || status == store.StatusSessionOnly {
 			if status == "expired" {
 				a.invalidateProxyLease(latest.ID)
@@ -439,14 +473,15 @@ func (a *App) refreshAccountOnce(ctx context.Context, acc *store.WechatAccount, 
 				}
 			}
 			a.clearKeepAliveRetry(latest.ID)
+			a.clearRenewalFailure(latest.ID)
 			a.notifyOffline(latest, status, err)
 		}
 		return status, false, err
 	}
-	// Only a moved expiry or rotated token counts as a renewal; confirmation-only
-	// probes preserve the existing credential state and schedule without rewriting.
+	// A native key can rotate without changing the scheduled timestamp.
 	renewed := refreshed.ExpiresAt != creds.ExpiresAt ||
-		refreshed.AccessToken != creds.AccessToken || refreshed.RefreshToken != creds.RefreshToken
+		refreshed.AccessToken != creds.AccessToken || refreshed.RefreshToken != creds.RefreshToken ||
+		creds.Provider == "pcmgr" && refreshed.PCMgr != creds.PCMgr
 	if !renewed && accountStatus(latest) == "alive" && !force {
 		return "alive", false, nil
 	}
@@ -455,9 +490,14 @@ func (a *App) refreshAccountOnce(ctx context.Context, acc *store.WechatAccount, 
 	if err != nil || !applied {
 		cancelSave()
 		if err == nil {
-			err = errors.New("account changed during refresh; result discarded")
+			err = fmt.Errorf("account changed during refresh; result discarded: %w", store.ErrAccountAuthorizationChanged)
 		}
 		return "unknown", false, err
+	}
+	if renewed {
+		// All sources converge here, even if a later ticket request fails.
+		a.clearKeepAliveRetry(latest.ID)
+		a.clearRenewalFailure(latest.ID)
 	}
 	if !force {
 		cancelSave()
@@ -501,7 +541,9 @@ func (a *App) setAccountStatus(ctx context.Context, accountID int64, status stri
 		_ = a.db.InvalidateAccountSessions(ctx, accountID)
 		a.invalidateProxyLease(accountID)
 		a.clearKeepAliveRetry(accountID)
+		a.clearRenewalFailure(accountID)
 		a.circuit.forget(accountID)
+		a.notifier.forgetKinds(accountID, noticeProtocol)
 		if acc, err := a.db.GetAccount(ctx, accountID); err == nil && acc != nil {
 			if guid, _ := acc.Credentials["device_guid"].(string); guid != "" {
 				a.releaseUnusedDeviceSubscription(ctx, acc.ScanProduct(), guid)

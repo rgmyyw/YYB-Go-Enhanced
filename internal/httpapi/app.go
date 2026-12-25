@@ -68,11 +68,11 @@ type Config struct {
 	// CORSAllowOrigins enables opt-in CORS (including OPTIONS preflight) on
 	// external protocol and health routes only; empty keeps same-origin policy.
 	CORSAllowOrigins []string
-	AdminUser       string
-	AdminPassword   string
-	CookieSecure    bool
-	EnablePCLogin   bool
-	SessionDuration time.Duration
+	AdminUser        string
+	AdminPassword    string
+	CookieSecure     bool
+	EnablePCLogin    bool
+	SessionDuration  time.Duration
 
 	// NotifyChannel/Token/Topic configure the operator's offline notices.
 	// Accounts with a script push channel also notify that channel unless
@@ -143,21 +143,21 @@ type App struct {
 	refreshCredentials func(context.Context, protocol.LoginBufferCredentials) (protocol.LoginBufferCredentials, error)
 	// oauthH5Invoke lets tests stub the web-authorize call behind the
 	// /wx/oauth auto-exchange; nil means the real /wx/h5code invoke.
-	oauthH5Invoke      wxappCall
-	checkLogin         func(context.Context, protocol.LoginBufferCredentials) (protocol.LoginBufferCredentials, error)
-	fetchLoginBuffer   func(context.Context, protocol.LoginBufferCredentials) (string, error)
-	exchangeAuthCode   func(context.Context, string, string) (protocol.LoginBufferResult, error)
-	fetchUserInfo      func(context.Context, protocol.LoginBufferCredentials) (map[string]any, error)
-	prepareScanSession func(context.Context, *store.WechatAccount, string, bool) error
-	renewNativeSession func(context.Context, *store.WechatAccount, string, time.Duration, time.Duration, bool) (bool, error)
-	qinglong           *qingLongClient
-	auth               *auth.Store
-	notifier           *offlineNotifier
-	circuit            *circuitBreaker
-	appIDs             *appIDPolicy
-	dynamicAppIDs      *dynamicAppIDDeny
-	pacer              *accountPacer
-	codeBurst          *codeBurstLimiter
+	oauthH5Invoke       wxappCall
+	checkLogin          func(context.Context, protocol.LoginBufferCredentials) (protocol.LoginBufferCredentials, error)
+	fetchLoginBuffer    func(context.Context, protocol.LoginBufferCredentials) (string, error)
+	exchangeAuthCode    func(context.Context, string, string) (protocol.LoginBufferResult, error)
+	fetchUserInfo       func(context.Context, protocol.LoginBufferCredentials) (map[string]any, error)
+	prepareScanSession  func(context.Context, *store.WechatAccount, string, bool) error
+	renewNativeSession  func(context.Context, *store.WechatAccount, string, time.Duration, time.Duration, bool) (bool, error)
+	qinglong            *qingLongClient
+	auth                *auth.Store
+	notifier            *offlineNotifier
+	circuit             *circuitBreaker
+	appIDs              *appIDPolicy
+	dynamicAppIDs       *dynamicAppIDDeny
+	pacer               *accountPacer
+	codeBurst           *codeBurstLimiter
 	h5PreferNonAppstore atomic.Bool
 
 	mu                     sync.Mutex
@@ -165,22 +165,25 @@ type App struct {
 	quickSessions          map[string]quickLoginSession
 	rejectedAccountDevices map[int64]map[string]struct{}
 	fleetDemoted           map[int64]fleetPenalty
-	refreshLocksMu    sync.Mutex
-	refreshLocks      map[int64]chan struct{}
-	loginMu           sync.Mutex
-	loginAttempts     map[string]loginAttempt
-	proxyMu           sync.Mutex
-	proxyLeases       map[int64]accountProxyLease
-	proxyLeaseLocksMu sync.Mutex
-	proxyLeaseLocks   map[int64]chan struct{}
-	keepAliveRetryMu  sync.Mutex
-	keepAliveRetryAt  map[int64]time.Time
-	panelSyncMu       sync.Mutex
-	accountLinkMu     sync.Mutex
-	serverLocMu       sync.Mutex
-	serverLoc         *proxyLocation
-	serverLocAt       time.Time
-	serverLocEndpoint string
+	refreshLocksMu         sync.Mutex
+	refreshLocks           map[int64]chan struct{}
+	loginMu                sync.Mutex
+	loginAttempts          map[string]loginAttempt
+	proxyMu                sync.Mutex
+	proxyLeases            map[int64]accountProxyLease
+	proxyLeaseLocksMu      sync.Mutex
+	proxyLeaseLocks        map[int64]chan struct{}
+	keepAliveRetryMu       sync.Mutex
+	keepAliveRetryAt       map[int64]time.Time
+	circuitOutcomeMu       sync.Mutex
+	renewalFailMu          sync.Mutex
+	renewalFailSince       map[int64]time.Time
+	panelSyncMu            sync.Mutex
+	accountLinkMu          sync.Mutex
+	serverLocMu            sync.Mutex
+	serverLoc              *proxyLocation
+	serverLocAt            time.Time
+	serverLocEndpoint      string
 
 	keepAliveCancel   context.CancelFunc
 	keepAliveDone     chan struct{}
@@ -395,6 +398,7 @@ func NewApp(cfg Config) (*App, error) {
 		proxyLeases:        map[int64]accountProxyLease{},
 		proxyLeaseLocks:    map[int64]chan struct{}{},
 		keepAliveRetryAt:   map[int64]time.Time{},
+		renewalFailSince:   map[int64]time.Time{},
 	}
 	app.h5PreferNonAppstore.Store(h5PreferNonAppstore)
 	// tuning.json changes the login budget and the fresh-session guard of the
@@ -939,13 +943,9 @@ func (a *App) handleAccountsRoot(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		accounts, ok := accountListForRequest(w, r, accounts)
+		out, ok := a.accountListForRequest(w, r, accounts)
 		if !ok {
 			return
-		}
-		out := make([]store.AccountPublic, 0, len(accounts))
-		for _, acc := range accounts {
-			out = append(out, a.enrichAccountPublic(acc))
 		}
 		writeJSON(w, http.StatusOK, out)
 	case http.MethodDelete:
@@ -1613,11 +1613,25 @@ func (a *App) resyncAll(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+func (a *App) channelHealth(acc *store.WechatAccount) (protocolHealth, renewalHealth string) {
+	if accountStatus(acc) == "expired" || acc.SessionOnly() {
+		return "", ""
+	}
+	if _, failing := a.renewalFailureSince(acc.ID); failing {
+		renewalHealth = "failing"
+	}
+	return a.circuit.protocolHealth(acc.ID), renewalHealth
+}
+
 func (a *App) enrichAccountPublic(acc *store.WechatAccount) store.AccountPublic {
+	if acc == nil {
+		return store.AccountPublic{}
+	}
 	pub := acc.Public()
-	if acc == nil || pub.Status != nil && *pub.Status == "expired" {
+	if pub.Status != nil && *pub.Status == "expired" {
 		return pub
 	}
+	pub.ProtocolHealth, pub.RenewalHealth = a.channelHealth(acc)
 	if pub.ScanProduct != "appstore" && pub.ScanProduct != "gameassist" {
 		return pub
 	}
@@ -1842,10 +1856,12 @@ func (a *App) storeFromScan(ctx context.Context, loginBuffer string, creds proto
 		}
 		if len(scanOnly) > 0 && scanOnly[0] {
 			a.invalidateProxyLease(acc.ID)
-			a.clearKeepAliveRetry(acc.ID)
 		}
-		// A new authorization starts with a clean breaker.
+		// A new authorization inherits neither cooldown nor renewal backoff.
+		a.clearKeepAliveRetry(acc.ID)
 		a.circuit.forget(acc.ID)
+		a.notifier.forget(acc.ID)
+		a.clearRenewalFailure(acc.ID)
 		a.clearFleetMemberPenalty(acc.ID)
 		a.events.Emit("account.scanned", eventlog.ForAccount(acc))
 	}
@@ -1950,24 +1966,54 @@ func (a *App) invokeWXApp(ctx context.Context, acc *store.WechatAccount, appID s
 		}
 		return nil, fmt.Errorf("resolve account proxy: %w", err)
 	}
-	result, callErr := call(ctx, acc, appID, payload, proxyValue, fallbackDirect)
-	if protocol.IsTimeoutError(callErr) && timeoutFailureStage(callErr) == "" {
-		callErr = &protocol.TimeoutStageError{Stage: "request_budget", Err: callErr}
-	}
-	a.recordCircuitOutcome(ctx, acc, appID, op, callErr)
-	if callErr == nil {
-		// This mini-program request succeeded; forget earlier empty outcomes.
-		if op == eventlog.OpGetCode {
-			a.dynamicAppIDs.recordSuccess(appID)
+	// Use only the last upstream attempt for health. The error returned to the
+	// caller can also contain an earlier ticket rejection or a local failure.
+	var lastErr error
+	var currentAttempt bool
+	attempt := func(used *store.WechatAccount) (map[string]any, error) {
+		currentAttempt = false
+		result, err := call(ctx, used, appID, payload, proxyValue, fallbackDirect)
+		if protocol.IsTimeoutError(err) && timeoutFailureStage(err) == "" {
+			err = &protocol.TimeoutStageError{Stage: "request_budget", Err: err}
 		}
-		return result, nil
+		if errors.Is(err, store.ErrAccountAuthorizationChanged) || errors.Is(err, store.ErrSessionChanged) {
+			return nil, store.ErrAccountAuthorizationChanged
+		}
+		// No snapshot read is necessary on an ordinary success with no history.
+		if err == nil && !(circuitEnabled && a.circuit.tracksResult(used.ID, appID, op)) &&
+			!(op == eventlog.OpGetCode && a.dynamicAppIDs.hasHistory(appID)) {
+			return result, nil
+		}
+		current, snapshotErr := a.db.GetAccount(ctx, used.ID)
+		if snapshotErr == nil && !current.SameAuthorization(used) {
+			return nil, store.ErrAccountAuthorizationChanged
+		}
+		lastErr, currentAttempt = err, snapshotErr == nil
+		return result, err
 	}
-	if op == eventlog.OpGetCode {
-		a.learnDeniedAppID(acc, appID, callErr)
+	defer func() {
+		if !currentAttempt || errors.Is(errOut, store.ErrAccountAuthorizationChanged) {
+			return
+		}
+		if op == eventlog.OpGetCode {
+			if lastErr == nil {
+				a.dynamicAppIDs.recordSuccess(appID)
+			} else {
+				a.learnDeniedAppID(acc, appID, lastErr)
+			}
+		}
+		if circuitEnabled {
+			a.recordCircuitOutcome(ctx, acc, appID, op, lastErr)
+		}
+	}()
+	result, callErr := attempt(acc)
+	if callErr == nil || errors.Is(callErr, store.ErrAccountAuthorizationChanged) {
+		return result, callErr
 	}
-	current, snapshotErr := a.db.GetAccount(ctx, acc.ID)
-	if errors.Is(callErr, store.ErrAccountAuthorizationChanged) || errors.Is(callErr, store.ErrSessionChanged) || snapshotErr == nil && !current.SameAuthorization(acc) {
-		return nil, store.ErrAccountAuthorizationChanged
+	if op == eventlog.OpH5Code && protocol.IsNativeOnlyAccount(acc) {
+		// An H5 failure is not an account health check. Leave the native
+		// authorization to keepalive instead of expiring it or asking for a ticket.
+		return nil, callErr
 	}
 	if acc.SessionOnly() {
 		var aaRejected *protocol.AutoAuthRejectedError
@@ -2040,7 +2086,7 @@ func (a *App) invokeWXApp(ctx context.Context, acc *store.WechatAccount, appID s
 			}
 			fresh := *acc
 			fresh.LoginBuffer = buffer
-			result, retryErr := call(ctx, &fresh, appID, payload, proxyValue, fallbackDirect)
+			result, retryErr := attempt(&fresh)
 			if retryErr != nil {
 				return nil, errors.Join(callErr, fmt.Errorf("retry with fresh login buffer: %w", retryErr))
 			}
@@ -2081,7 +2127,7 @@ func (a *App) invokeWXApp(ctx context.Context, acc *store.WechatAccount, appID s
 		if bufferErr == nil {
 			fresh := *acc
 			fresh.LoginBuffer = buffer
-			result, retryErr := call(ctx, &fresh, appID, payload, proxyValue, fallbackDirect)
+			result, retryErr := attempt(&fresh)
 			if retryErr != nil {
 				return nil, errors.Join(callErr, fmt.Errorf("retry with fresh login buffer: %w", retryErr))
 			}
@@ -2122,16 +2168,37 @@ func (a *App) invokeWXApp(ctx context.Context, acc *store.WechatAccount, appID s
 		return nil, errors.Join(callErr, fmt.Errorf("refresh account credentials: %w", refreshErr))
 	}
 	fresh, err := a.db.GetAccount(ctx, acc.ID)
-	if err == nil && fresh != nil {
-		acc = fresh
+	if err != nil {
+		return nil, fmt.Errorf("read refreshed account: %w", err)
 	}
-	return call(ctx, acc, appID, payload, proxyValue, fallbackDirect)
+	if fresh == nil || fresh.OpenID != acc.OpenID {
+		return nil, store.ErrAccountAuthorizationChanged
+	}
+	acc = fresh
+	return attempt(acc)
 }
 
-// recordCircuitOutcome classifies one protocol result for the breaker. Only an
-// application -14 or an empty code count toward holding a target or session
-// off; network, ManualAuth and OAuth failures are handled elsewhere and never
-// trip it. A success clears the account's breaker state.
+// A combined refusal is not a bare -14 for retry/expiry decisions. Count the
+// observed PCMgr sequence only for the mini-program circuit (#222).
+func pcMgrCompositeRefusal(err error) bool {
+	var recovery *protocol.CodeSessionRecoveryError
+	if !errors.As(err, &recovery) {
+		return false
+	}
+	var application, manual, ticket bool
+	for _, d := range credentialDiagnostics(recovery.Cause) {
+		switch {
+		case d.Stage == "shortlink_application" && d.UpstreamCode == -14:
+			application = true
+		case d.Stage == "manual_auth" && d.UpstreamCode == -10:
+			manual = true
+		case d.Stage == "pcmgr_login_buffer" && d.UpstreamCode == 6:
+			ticket = true
+		}
+	}
+	return application && manual && ticket
+}
+
 func (a *App) recordCircuitOutcome(ctx context.Context, acc *store.WechatAccount, appID, op string, callErr error) {
 	if enabled, err := a.accountCircuitEnabled(ctx, acc.ID); err != nil || !enabled {
 		return
@@ -2141,14 +2208,25 @@ func (a *App) recordCircuitOutcome(ctx context.Context, acc *store.WechatAccount
 	switch {
 	case callErr == nil:
 		outcome = circuitOK
-	case protocol.IsApplicationRequestRejection(callErr):
+	case protocol.IsApplicationRequestRejection(callErr),
+		countsTowardSession(op) && acc.ScanProduct() == "pcmgr" && pcMgrCompositeRefusal(callErr):
 		outcome = circuitAppReject
 	case errors.Is(callErr, protocol.ErrLoginCodeUnavailable):
 		outcome = circuitEmptyCode
-	case errors.As(callErr, &loginRejected) && loginRejected.Stage == "jslogin_business" && (loginRejected.Code == -12030 || loginRejected.Code == -13000):
+	case countsTowardSession(op) && errors.As(callErr, &loginRejected) && loginRejected.Stage == "jslogin_business" && (loginRejected.Code == -12030 || loginRejected.Code == -13000):
 		outcome = circuitRiskReject
 	}
-	if scope := a.circuit.record(acc.ID, appID, op, outcome); scope != "" {
+	// Keep recovery and the corresponding notification claim in breaker order.
+	// Delivery itself is asynchronous and never holds this lock.
+	a.circuitOutcomeMu.Lock()
+	scope := a.circuit.record(acc.ID, appID, op, outcome)
+	if outcome == circuitOK && countsTowardSession(op) {
+		a.notifier.forgetKinds(acc.ID, noticeProtocol)
+	} else if scope == "session" && !acc.SessionOnly() {
+		a.notifyOffline(acc, protocolWarning, callErr)
+	}
+	a.circuitOutcomeMu.Unlock()
+	if scope != "" {
 		fields := eventlog.ForAccount(acc).WithTarget(appID, op, "")
 		fields.Rejections = []eventlog.Rejection{{Stage: "circuit_" + scope}}
 		a.events.Emit("protocol.circuit_open", fields)

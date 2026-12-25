@@ -133,7 +133,7 @@ func (a *App) handleLinkCallbackFailure(link *store.AccountLink, login *qrLoginS
 	}
 	rejectedGUID := ""
 	var cb *qr.AppstoreCallbackError
-	if errors.As(err, &cb) && cb.Status == http.StatusForbidden && login != nil && login.Session != nil {
+	if errors.As(err, &cb) && cb.IsDeviceRejection() && login != nil && login.Session != nil {
 		rejectedGUID = strings.TrimSpace(login.Session.ClientGUID)
 	}
 	a.retireCallbackFailedQRSession(login)
@@ -931,6 +931,8 @@ func (a *App) confirmAccountLinkQR(w http.ResponseWriter, r *http.Request, token
 		a.invalidateProxyLease(acc.ID)
 		a.clearKeepAliveRetry(acc.ID)
 		a.circuit.forget(acc.ID)
+		a.notifier.forget(acc.ID)
+		a.clearRenewalFailure(acc.ID)
 		a.events.Emit("account.scanned", eventlog.ForAccount(acc))
 		dropAfterConfirm = true
 		if err := a.activateScannedAccount(r.Context(), acc); err != nil {
