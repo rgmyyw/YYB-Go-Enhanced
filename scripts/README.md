@@ -370,7 +370,8 @@ python3 baihua_vote.py --probe-yyb-oauth --ref 2
   开启协议鉴权时设置 `YYB_API_KEY`（Bearer）。可用 `ELM_ONLY_REFS=1,2` 只跑指定账号。
   取码 / 换登录态失败时回退同目录 `elm_cookies_cache.json` 中该账号上次缓存。
 
-脚本头部元数据为 `# cron: 30 8 * * *`，自带 0~15 分钟随机错峰启动（`ELM_OFFSET_MAX=0` 关闭）、
+脚本头部元数据为 `# cron: 8 11 * * *`（入库存为避免与哈根达斯 8:30 撞车而重排；上游原值
+`30 8 * * *`，脚本自带 0~15 分钟随机错峰启动，`ELM_OFFSET_MAX=0` 关闭）、
 按账号的每日一次锁（`ELM_FORCE=1` 强制重跑）和风控熔断。常用开关：`ELM_SKIP_SIGNIN=1`、
 `ELM_SKIP_TASKS=1`、`ELM_SKIP_DRAW=1`、`ELM_CULTIVATION=0`、`ELM_DEBUG=1`、`ELM_PROXY`。
 排错命令：`--dump-account`、`--prime`、`--selftest`、`--risk-check`。
@@ -387,7 +388,7 @@ python3 baihua_vote.py --probe-yyb-oauth --ref 2
 
 - 青龙环境变量 `YYB_SERVER` 每行一个 `地址@账号ID或OpenID`，可另设 `YYB_API_KEY`（Bearer）；
 - token 缓存默认写入脚本同目录 `mcypcookie.json`，可用 `MCYP_CACHE_FILE` 指定；
-- 脚本头部元数据 `// cron: 30 8 * * *`，已接入 `yyb-account-guard.js` 账号公共状态缓存；
+- 脚本头部元数据 `// cron: 37 6 * * *`（上游原值 `30 8 * * *`，入库时按文件名哈希重排以错开幸运星），已接入 `yyb-account-guard.js` 账号公共状态缓存；
 - 未登录 / 取码失败等明确错误会记录状态，任一账号失败时退出码为 1。
 
 本次仅完成语法检查与静态合并，尚未在真实账号上验收名创优品登录与任务结果。

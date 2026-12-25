@@ -6,7 +6,7 @@
 
 | 类别 | 识别方式 | 订阅时 |
 | --- | --- | --- |
-| 任务脚本（193） | 有 `__main__` 或顶层执行入口 | 创建任务 |
+| 任务脚本（195） | 有 `__main__` 或顶层执行入口 | 创建任务 |
 | 公共模块（3） | 被其他脚本 import / require，自身无入口：`yyb_compat.py`、`yyb_account_guard.py`、`yyb-account-guard.js` | 进黑名单和依赖：拉取，不建任务 |
 | 工具（4） | `channel_oauth_probe.py`、`inspect_channel_artifacts.py`、`ldplayer_channel_probe.py`、`ldplayer_sdk_control.py` | 黑名单：不拉取 |
 | 测试（12） | `test_*.py` | 黑名单：不拉取 |

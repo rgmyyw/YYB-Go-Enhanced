@@ -187,16 +187,40 @@ class ScriptControlTests(unittest.TestCase):
         self.assertEqual(FakeQingLongHandler.api_writes, [])
 
 
+# 与 scripts/AGENTS.md 的订阅黑名单保持一致：工具与测试文件不参与订阅。
+SUBSCRIPTION_BLACKLIST = ("test_*", "inspect_*", "ldplayer_sdk_control*", "*_probe.py")
+# 公共模块只被 import / require，按规范不写 cron 与 new Env。
+COMMON_MODULES = ("yyb_compat.py", "yyb_account_guard.py", "yyb-account-guard.js")
+
+
 class ScriptMetadataTests(unittest.TestCase):
     def test_all_subscribable_scripts_have_anchored_name_metadata(self):
         missing = []
         for pattern in ("*.py", "*.js"):
             for path in sorted((ROOT / "scripts").glob(pattern)):
+                if any(path.match(rule) for rule in SUBSCRIPTION_BLACKLIST):
+                    continue
                 head = path.read_text(encoding="utf-8-sig").splitlines()[:40]
                 comment = "//" if path.suffix == ".js" else "#"
                 if not any(line.lstrip().startswith(f"{comment} name:") for line in head):
                     missing.append(path.name)
         self.assertEqual(missing, [], f"missing name metadata: {missing}")
+
+    def test_all_task_scripts_have_qinglong_env_and_cron_metadata(self):
+        missing = []
+        for pattern in ("*.py", "*.js"):
+            for path in sorted((ROOT / "scripts").glob(pattern)):
+                if path.name in COMMON_MODULES:
+                    continue
+                if any(path.match(rule) for rule in SUBSCRIPTION_BLACKLIST):
+                    continue
+                head = path.read_text(encoding="utf-8-sig").splitlines()[:40]
+                comment = "//" if path.suffix == ".js" else "#"
+                has_cron = any(line.lstrip().startswith(f"{comment} cron:") for line in head)
+                has_env = any("new Env(" in line for line in head)
+                if not (has_cron and has_env):
+                    missing.append(path.name)
+        self.assertEqual(missing, [], f"missing cron/new Env metadata: {missing}")
 
 
 if __name__ == "__main__":

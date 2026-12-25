@@ -118,7 +118,7 @@ sync_repo_scripts() (
 
   mkdir -p "$destination_dir"
   cp -a "$temp_repo/scripts/." "$destination_dir/"
-  log "同步完成：$destination_dir（未创建或修改青龙任务）"
+  log "同步完成：${destination_dir}（未创建或修改青龙任务）"
 )
 
 read_metadata() {
@@ -206,9 +206,9 @@ print(data.get("message") or data.get("msg") or "")
   [[ "$code" == '200' || "$code" == '0' ]] || die "青龙任务接口拒绝操作：${message:-未知错误}"
 
   if [[ -n "$existing_id" ]]; then
-    log "已更新任务：$task_name（$command）"
+    log "已更新任务：${task_name}（${command}）"
   else
-    log "已创建任务：$task_name（$command）"
+    log "已创建任务：${task_name}（${command}）"
   fi
 }
 
@@ -278,6 +278,6 @@ case "$action" in
     usage
     ;;
   *)
-    die "未知动作：$action（支持 sync、pull、install）"
+    die "未知动作：${action}（支持 sync、pull、install）"
     ;;
 esac
